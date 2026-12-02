@@ -206,6 +206,25 @@ def reopen_if_explicitly_closed(
     return reason
 
 
+def stamp_created_source(holder: StoreHolder, session_id: str, source: Any) -> int:
+    """Repair an unset ``created_source`` from the session's own creation policy (an older owner's
+    routing write relabelled ``source`` to ``local`` and left the provenance ``unknown``). Never
+    overwrites a real surface; a repair of a compression tip stamps its unset ancestors too."""
+    from gateway.session_policy import created_surface
+    surfaced = created_surface(source)
+    if not surfaced:
+        return 0
+
+    def _do(conn):
+        changed = conn.execute(
+            "UPDATE sessions SET created_source = ? WHERE id = ? AND "
+            + _UNSET_CREATED_SQL.format(col="created_source"), (surfaced, session_id)).rowcount
+        if changed:
+            stamp_compression_ancestors(conn, session_id)
+        return changed
+    return holder._execute_write(_do)
+
+
 def stamp_legacy_compression_chains(holder: StoreHolder) -> int:
     """Stamp the unset ancestors of chains compressed before write-time stamping from their
     stamped segments, through ``stamp_compression_ancestors`` (same edge checks; a known value

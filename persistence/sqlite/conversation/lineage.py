@@ -18,7 +18,7 @@ from ._store.compression import (
     get_compression_recovery_deadline, get_compression_tip, get_tool_rotation_root, increment_compression_overload_streak,
     publish_compression_child, reopen_orphaned_compression_session, set_compression_fallback_streak,
     set_compression_ineffective_count, set_compression_overload_streak, set_compression_recovery_deadline,
-    stamp_legacy_compression_chains, _is_compression_child_row,
+    stamp_created_source, stamp_legacy_compression_chains, _is_compression_child_row,
 )
 from ._store.messages import (
     _resume_lineage_ids, get_ancestor_display_prefix, get_conversation_root, is_explicit_fork_child,
@@ -85,6 +85,11 @@ class SQLiteLineageRepository:
         holder = self._store.holder()
         with refusals(holder):
             return stamp_legacy_compression_chains(holder)
+
+    def stamp_created_source(self, session_id: SessionId, source: str) -> int:
+        holder = self._store.holder()
+        with refusals(holder, session_id):
+            return stamp_created_source(holder, session_id, source)
 
     def set_compression_fallback_streak(self, session_id: SessionId, value: int) -> None:
         holder = self._store.holder()

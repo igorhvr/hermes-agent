@@ -12,6 +12,40 @@ def _store_scope(home):
     return profile_scope(home=Path(home))
 
 
+def _unset_acp_receipt_rows(persistence):
+    """Rows whose private local receipt proves ACP creation but whose ``created_source`` an older
+    owner left unset (its first routing write relabelled the row to ``local``). The receipt's own
+    policy is the provenance, so the picker still lists them before the owner's boot repair runs."""
+    from gateway.session_policy import created_surface
+    rows = {}
+    try:
+        ids = persistence.bindings.local_session_ids()
+    except Exception:  # health: allow BLE001 -- a store without receipts has nothing to repair
+        return rows
+    for sid in ids:
+        try:
+            receipt = persistence.bindings.receipt(sid)
+        except Exception:  # health: allow BLE001 -- an undecodable receipt is not a row to list
+            continue
+        if created_surface(receipt.policy.get('source')) != 'acp':
+            continue
+        target = receipt.entry.get('session_id') if isinstance(receipt.entry, dict) else None
+        if not isinstance(target, str):
+            continue
+        try:
+            row = persistence.sessions.get(target)
+        except Exception:  # health: allow BLE001 -- one unreadable row never hides the catalog
+            continue
+        if row is None or row.source != 'local' or created_surface(row.created_source):
+            continue
+        if row.hidden or row.archived:
+            continue
+        cells = row.as_session_row()
+        cells['last_active'] = row.last_activity_at
+        rows[str(target)] = cells
+    return rows
+
+
 def read_catalog_rows(home):
     scope = _store_scope(home)
     if not store_exists(scope):
@@ -26,7 +60,9 @@ def read_catalog_rows(home):
                  else SessionQuery(sources=tuple(expanded[0]), local_created_sources=tuple(expanded[1])))
         entries = persistence.sessions.list_sessions(query, SessionWindow(limit=1000))
         rows = [entry.as_list_row() for entry in entries]
-        return {str(row["id"]): dict(row) for row in rows}
+        catalog = {str(row["id"]): dict(row) for row in rows}
+        catalog.update(_unset_acp_receipt_rows(persistence))
+        return catalog
 
 
 def _local_owners(persistence):

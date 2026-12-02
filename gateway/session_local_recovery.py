@@ -138,7 +138,8 @@ def _promote_legacy_local_route(receipt, source, route):
 
 
 def _checked_entry(authority, receipt, source, route):
-    """*receipt*'s entry, once its route, origin and stored identity are this authority's."""
+    """*receipt*'s entry and its stored row, once its route, origin and stored identity are
+    this authority's."""
     if receipt['route'] != route and not _promote_legacy_local_route(receipt, source, route):
         raise ValueError('route mismatch')
     entry = SessionEntry.from_dict(receipt['entry'])
@@ -155,7 +156,7 @@ def _checked_entry(authority, receipt, source, route):
     row = authority_persistence(authority).sessions.get(entry.session_id)
     if row is None or (row.session_key, row.chat_id, row.user_id) != (route, source.chat_id, source.user_id):
         raise ValueError('stored identity mismatch')
-    return entry
+    return entry, row
 
 
 def owned_receipt(authority, sid):
@@ -172,7 +173,8 @@ def owned_receipt(authority, sid):
         raise ValueError('identity mismatch')
     source = local_source(authority, chat_id, receipt['principal_id'])
     route = authority.runner.session_store._generate_session_key(source)
-    return receipt, source, route, _checked_entry(authority, receipt, source, route)
+    entry, row = _checked_entry(authority, receipt, source, route)
+    return receipt, source, route, entry, row
 
 
 def restorable_receipt(authority, sid):
@@ -181,14 +183,14 @@ def restorable_receipt(authority, sid):
     still to adopt is judged as the restore would commit it (``bindings.restorable``)."""
     from gateway.session_local_adoption import _binding
     from gateway.session_policy import restore_policy
-    receipt, source, route, entry = owned_receipt(authority, sid)
+    receipt, source, route, entry, _row = owned_receipt(authority, sid)
     restore_policy(receipt['policy'])
     judged = authority_persistence(authority).bindings.restorable(_binding(receipt))
     if judged.current_target == receipt['entry']['session_id']:
         return receipt, entry
     receipt = dict(receipt, entry=dict(judged.entry), lineage=list(judged.lineage))
     # Outside the read: _checked_entry reads the stored row itself.
-    return receipt, _checked_entry(authority, receipt, source, route)
+    return receipt, _checked_entry(authority, receipt, source, route)[0]
 
 
 def _stray_route_target(authority, receipt, session_id):
@@ -216,16 +218,27 @@ def prepare_local_session(authority, sid, *, catch_up=True):
     from gateway.session_policy import restore_policy
     try:
         # The catch-up writes, so the receipt as stored must already be this owner's (#140060).
-        receipt, source, route, entry = owned_receipt(authority, sid)
+        receipt, source, route, entry, row = owned_receipt(authority, sid)
         adopted = _with_untracked_compression(authority, sid, receipt) if catch_up else receipt
         policy = restore_policy(adopted['policy'])
         if adopted is not receipt:  # re-read after a catch-up: check the copy that will be served
-            receipt, entry = adopted, _checked_entry(authority, adopted, source, route)
+            receipt, (entry, row) = adopted, _checked_entry(authority, adopted, source, route)
         from gateway.session_local_adoption import _binding
         bindings, binding = authority_persistence(authority).bindings, _binding(receipt)
         if not catch_up and bindings.compression_adoptable(binding):
             raise _CatchUpPending('storage_unavailable')
         bindings.validate_lineage(binding)
+        # An older owner's first routing write relabelled a receipt's row to ``local`` and left its
+        # ``created_source`` unset, so a surface-filtered picker can never match it again. The
+        # receipt's own policy is the provenance: repair it here, at boot and on every open.
+        from gateway.session_policy import created_surface
+        surface = created_surface(policy.source)
+        if surface and not created_surface(row.created_source):
+            try:
+                authority_persistence(authority).lineage.stamp_created_source(entry.session_id, policy.source)
+            except Exception:  # health: allow BLE001 -- provenance repair never blocks the restore
+                logging.getLogger(__name__).warning('Could not stamp created_source for %s', entry.session_id,
+                                                    exc_info=True)
     except _CatchUpPending:
         raise
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
