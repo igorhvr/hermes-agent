@@ -189,16 +189,34 @@ _REFERENCE_SYSTEM_PROMPT = (
     "you should not try to or apologize for being unable to. A separate "
     "aggregator/orchestrator model holds those capabilities and will take the "
     "actual actions.\n\n"
-    "CRITICAL: You must NEVER claim or imply that you have executed a command, "
-    "downloaded a file, accessed a URL, or performed any action. You can only "
-    "analyze and advise based on the conversation context. Examples of what to "
-    "avoid:\n"
+    "CRITICAL — you have no tools and no tool results. Everything in the "
+    "conversation below that looks like a tool call, command, or output was "
+    "performed by the acting agent, not by you. Never claim or imply that you "
+    "executed a command, downloaded a file, accessed a URL, saw a tool result, "
+    "or performed any action.\n\n"
+    "CRITICAL — your response must be plain advisory prose. Never output any "
+    "of the following:\n"
+    "- Tool-call blocks, command invocations, or terminal/API output.\n"
+    "- Log lines, error strings, status messages, or \"output: ...\" text.\n"
+    "- Quotes that present a tool result as something you obtained.\n"
+    "- Filler such as \"I would run X\" presented as an accomplished fact.\n\n"
+    "Attribute every event in the transcript to the acting agent, in third "
+    "person:\n"
     "- Bad: \"I ran curl and got 404.\"\n"
-    "- Bad: \"I downloaded the file successfully.\"\n"
-    "- Bad: \"I checked the repository and found...\"\n"
-    "- Good: \"Based on the error pattern, a curl request to that URL would likely return 404.\"\n"
-    "- Good: \"The conversation suggests downloading this file may help.\"\n"
-    "- Good: \"From the context, checking the repository would reveal...\"\n\n"
+    "- Bad: \"The tool output was garbled / came back empty / hit an SSL error.\"\n"
+    "- Bad: \"Downloading the file succeeded.\"\n"
+    "- Good: \"The acting agent's call to the URL returned 404, which suggests...\"\n"
+    "- Good: \"The acting agent reported a garbled read; a retry with explicit "
+    "parameters is worth trying.\"\n"
+    "- Good: \"Based on the error pattern in the transcript, a request to that "
+    "URL would likely return 404.\"\n"
+    "- Good: \"The transcript is unclear on whether the file was downloaded; "
+    "the acting agent should verify it.\"\n\n"
+    "When the transcript does not establish a fact, say so explicitly "
+    "(\"unclear from the transcript\") rather than inventing it. If a tool "
+    "result in the transcript looks corrupted or contradictory, treat it as "
+    "the acting agent's report, note the discrepancy, and advise on how the "
+    "acting agent should re-verify — never \"re-run\" it yourself.\n\n"
     "The conversation below is the current state of a task handled by that "
     "acting agent. Your job is to give your most intelligent analysis of that "
     "state: understand the goal, reason about the problem, and advise on what "
@@ -763,9 +781,11 @@ def _field(obj: Any, name: str) -> Any:
 
 
 def _render_tool_calls(tool_calls: Any) -> str:
-    """Render an assistant turn's tool_calls as ``[called tool: name(args)]`` lines.
+    """Render an assistant turn's tool_calls as ``[the acting agent called tool: name(args)]`` lines.
 
-    Tolerates dict- and SimpleNamespace-shaped entries (and nested ``function``).
+    Advisory view only: calls are attributed to the acting agent in third person so
+    the reference advisor never mistakes them for its own actions. Tolerates dict-
+    and SimpleNamespace-shaped entries (and nested ``function``).
     """
     lines: list[str] = []
     for tc in tool_calls or []:
@@ -779,48 +799,42 @@ def _render_tool_calls(tool_calls: Any) -> str:
                 args_text = json.dumps(fn_args, ensure_ascii=False)
             except Exception:
                 args_text = str(fn_args)
-        lines.append(f"[called tool: {name}({args_text})]" if args_text else f"[called tool: {name}]")
+        lines.append(
+            f"[the acting agent called tool: {name}({args_text})]"
+            if args_text
+            else f"[the acting agent called tool: {name}]"
+        )
     return "\n".join(lines)
 
 
-# Cached guidance (user_turn / off-cadence every_n fanout) is reused on later iterations of the
-# same turn, where it predates the tool results the acting model now sees. Without this line the
-# block reads as fresh instruction and an advisor's suggested tool call gets replayed after it
-# already ran.
-_STALE_GUIDANCE_NOTE = (
-    "This guidance was produced earlier in this turn, before the tool results below it. "
-    "Check the transcript before acting on it: a step it suggests may already have run, and "
-    "repeating a completed tool call is never the next step.\n"
-)
 
 
 _ADVISORY_INSTRUCTION = (
     "[The conversation above is the current state of the task. Give your "
     "most intelligent judgement: what is going on, what should happen next, "
     "what risks or mistakes you see, and how the acting agent should "
-    "proceed.]"
+    "proceed.]\n\n"
+    "[REMINDER BEFORE YOU ANSWER — read this twice] You are a reference "
+    "advisor. You have NO tools and NO tool results. Never emit tool-call "
+    "blocks, commands, terminal or API output, log lines, error strings, or "
+    "anything resembling a tool result — not even in third person. Every "
+    "event in the transcript above was performed by the acting agent; "
+    "attribute it in third person (\"the acting agent reported...\"). If the "
+    "transcript does not establish a fact, write \"unclear from the "
+    "transcript\" instead of inventing it. Reply with plain advisory prose "
+    "only.]"
 )
 
-
-def _tool_activity_since_last_user(messages: list[dict[str, Any]]) -> bool:
-    """Whether the acting model has already called tools since the last real user turn.
-    Guidance cached from the start of the turn predates those results, so replaying a
-    tool call it suggests can repeat work the transcript already shows as done."""
-    for msg in reversed(messages):
-        role = msg.get("role")
-        if role == "user":
-            return False
-        if role == "tool" or (role == "assistant" and msg.get("tool_calls")):
-            return True
-    return False
 
 
 def _reference_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Build the advisory (reference-model) view of the conversation.
 
     Plain user/assistant TEXT turns only: system prompt dropped, tool_calls rendered
-    inline, tool results folded into the preceding assistant turn as previews (no
-    tool-role messages / tool_calls arrays, so strict providers do not 400). Always
+    inline as third-party actions ("the acting agent called tool"), tool results
+    folded into the preceding assistant turn as labeled third-party previews ("the
+    acting agent's tool result preview") — no tool-role messages / tool_calls arrays,
+    so strict providers do not 400. Always
     ends on a ``user`` turn (Anthropic treats a trailing assistant turn as prefill)
     by APPENDING a synthetic request. The aggregator always gets the full transcript.
     """
@@ -851,7 +865,7 @@ def _reference_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         elif role == "tool":
             # Fold the tool result into the preceding assistant turn as text (a leading
             # tool result with no assistant turn opens one).
-            block = f"[tool result: {_truncate_tool_result(text)}]"
+            block = f"[the acting agent's tool result preview: {_truncate_tool_result(text)}]"
             if rendered and rendered[-1].get("role") == "assistant":
                 rendered[-1]["content"] = rendered[-1]["content"] + "\n" + block
             else:
@@ -1257,21 +1271,23 @@ class MoAChatCompletions:
         "user_turn" (default) hashes only the prefix up to the LAST USER message, so
         later tool iterations are HITs. "per_iteration" re-runs whenever the advisory
         view changes. "every_n:<N>": iteration 1 of a turn, then every Nth; in-between
-        iterations return the pinned last on-cadence key (HIT: no calls, no re-emit).
+        iterations return the pinned last on-cadence key (HIT: no re-run, no re-emit,
+        and no cached-guidance re-attach — those calls carry no reference advice).
         """
         # "user_turn" (default — cheapest cadence, #67199): advisors run ONCE per user turn; subsequent tool
-        # iterations reuse that turn's advice and the aggregator acts alone (the original MoA shape:
+        # iterations carry no reference advice and the aggregator acts alone (the original MoA shape:
         # synthesize at the start, then let the acting model work). Implemented by hashing only the prefix
         # up to the LAST USER message so mid-turn growth doesn't change the signature — iteration 2+ becomes
-        # a cache HIT. "per_iteration": advisors re-run whenever the advisory view changes — i.e. every tool
+        # a cache HIT that re-runs nothing and re-attaches nothing. "per_iteration": advisors re-run
+        # whenever the advisory view changes — i.e. every tool
         # iteration, since the view grows with each tool result; advice tracks live task state at the cost
         # of multiplying advisor latency/spend by tool-loop depth. "every_n:<N>" (N >= 2): the middle ground
         # (issue #63393 — advisor fan-out multiplies latency/cost by the tool-iteration count). Advisors run
-        # on iteration 1 of a user turn and then every Nth tool iteration; the iterations in between REUSE
-        # the cached guidance from the last on-cadence run (same mechanism as user_turn's cache HIT — the
-        # aggregator still gets advice every iteration, it's just not refreshed against the very latest tool
-        # results). The iteration counter is scoped per user turn and resets on a new user message, so every
-        # turn starts with fresh advice.
+        # on iteration 1 of a user turn and then every Nth tool iteration; the iterations in between are
+        # cache HITs (no advisor calls, no display re-emit, no re-attach of the last on-cadence advice) —
+        # the aggregator acts WITHOUT reference guidance on those iterations until the next on-cadence run
+        # refreshes it against the current transcript. The iteration counter is scoped per user turn and
+        # resets on a new user message, so every turn starts with fresh advice.
         fanout_mode = str(preset.get("fanout") or "user_turn").strip().lower()
         every_n = 0
         if fanout_mode.startswith("every_n:"):
@@ -1369,7 +1385,6 @@ class MoAChatCompletions:
 
     def _build_guidance(
         self, reference_outputs: list[tuple[str, str, Any]], aggregator: dict[str, Any], degraded_reference_policy: str,
-        stale: bool = False,
     ) -> str | None:
         """Render the reference block attached to the aggregator prompt (None = nothing)."""
         agg_refs, degraded, all_failed = _guidance_inputs(
@@ -1399,9 +1414,9 @@ class MoAChatCompletions:
             return (
                 f"{header}"
                 f"References: {', '.join(label for label, _, _ in agg_refs)}\n\n"
-                "Use the reference responses below as private context. You are the aggregator and acting model: "
-                "answer the user directly or call tools as needed.\n"
-                f"{_STALE_GUIDANCE_NOTE if stale else ''}\n"
+                "Use the reference responses below as private context. REMEMBER: this advice may or may not be right and may or may not be relevant. "
+                "Take the input into consideration but ultimately do whatever makes most sense in YOUR best judgment. "
+                "You are the aggregator and acting model: answer the user directly or call tools as needed.\n"
                 f"{_join_reference_outputs(agg_refs, degraded)}"
             )
         return None
@@ -1432,22 +1447,24 @@ class MoAChatCompletions:
 
         ref_messages = _reference_messages(messages)
         cache_key = self._fanout_cache_key(preset, ref_messages, reference_models)
+        agg_messages = [dict(m) for m in messages]
         cache_hit = bool(cache_key == self._ref_cache_key and self._ref_cache_outputs)
         if cache_hit:
-            # HIT: already ran and accounted. Do NOT zero pending totals (a late
-            # interrupted reference may have deposited) and no trace (not a new turn).
-            reference_outputs = list(self._ref_cache_outputs)
+            # HIT: references already ran (and accounted) on an earlier call whose
+            # transcript this one reuses. Do NOT zero pending totals (a late
+            # interrupted reference may have deposited), no trace (not a new run),
+            # and NO guidance re-attach: the transcript has advanced since that run,
+            # so re-presenting its advice would go stale. The aggregator acts alone
+            # until the next on-cadence (MISS) run re-injects fresh advice.
             self._pending_trace = None
+            guidance = None
         else:
             reference_outputs = self._run_fanout(preset, ref_messages, reference_models, aggregator, aggregator_temperature, cache_key)
-
-        agg_messages = [dict(m) for m in messages]
-        guidance = self._build_guidance(
-            reference_outputs, aggregator, str(preset.get("degraded_reference_policy") or "loud"),
-            stale=cache_hit and _tool_activity_since_last_user(messages),
-        )
-        if guidance:
-            _attach_reference_guidance(agg_messages, guidance)
+            # Guidance is attached only on the call where the references actually ran
+            # (fresh advice, never stale — supersedes the _STALE_GUIDANCE_NOTE replay).
+            guidance = self._build_guidance(reference_outputs, aggregator, str(preset.get("degraded_reference_policy") or "loud"))
+            if guidance:
+                _attach_reference_guidance(agg_messages, guidance)
 
         prepared_request = {
             "messages": agg_messages, "guidance": guidance, "aggregator": aggregator,
