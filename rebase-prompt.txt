@@ -1,0 +1,9 @@
+Do a git fetch nous. Then create a worktree based on nous/main and leave all tests running in the background - this will take a while, and will establish a useful baseline of the status of tests on upstream. Then classify the failed tests by cause. If any are simply caused by missing dependencies, install the missing dependencies and re-run them so we have a more useful baseline of actual test success or failure not caused by missing dependencies only.
+
+Then rebase my local main on top of nous/main fixing any conflicts that arise intelligently. Then review all local commits to make sure that this new rebased version keeps the *intention* behind the commits. So if a local feature is implemented on top of a hook that is no longer used, for instance, it might be necessary to adjust or re-implement it.
+
+If upstream implemented a local feature, drop the local implementation and keep the one from upstream - unless the upstream implementation is incomplete, in which case you can rebuild the missing scope on top of what came from upstream.
+
+For things you need to develop for any reason use tamandua feature-dev-merge-worktree or bug-fix-merge-worktree runs (load the latest tamandua skill from `tamandua skill-path ` so you know how to use it).
+
+When you finish, run all tests on the local version and compare with the baseline you established from upstream - if there are any regressions caused by local changes, fix them and run again until all tests that pass in upstream pass locally (per baseline established) and tests for local features pass too.
