@@ -15,10 +15,15 @@ Tests cover:
 import asyncio
 import hashlib
 import json
+import os
+import re
+import stat
+import sys
 import time
 import types
 import uuid
 from pathlib import Path
+from urllib.parse import urlparse
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -28,12 +33,17 @@ from aiohttp.test_utils import TestClient, TestServer
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.api_server import (
     APIServerAdapter,
+    MAX_REQUEST_BYTES,
     ResponseStore,
     _api_request_profile,
     _IdempotencyCache,
+    _CORS_HEADERS,
+    _StreamDataURLFilter,
     _derive_chat_session_id,
     _request_agent_overrides,
     _request_relay_metadata,
+    body_limit_middleware,
+    check_api_server_requirements,
     cors_middleware,
     security_headers_middleware,
 )
@@ -351,45 +361,8 @@ class TestRuntimeStatusMetrics:
 
 
 # ---------------------------------------------------------------------------
-# Helpers for HTTP tests
-# ---------------------------------------------------------------------------
-
-
-def _make_adapter(api_key: str = "", cors_origins=None) -> APIServerAdapter:
-    """Create an adapter with optional API key."""
-    extra = {}
-    if api_key:
-        extra["key"] = api_key
-    if cors_origins is not None:
-        extra["cors_origins"] = cors_origins
-    config = PlatformConfig(enabled=True, extra=extra)
-    return APIServerAdapter(config)
-
-
-def _create_app(adapter: APIServerAdapter) -> web.Application:
-    """Create the aiohttp app from the adapter (without starting the full server)."""
-    mws = [mw for mw in (cors_middleware, security_headers_middleware) if mw is not None]
-    app = web.Application(middlewares=mws)
-    app["api_server_adapter"] = adapter
-    app.router.add_get("/health", adapter._handle_health)
-    app.router.add_get("/health/detailed", adapter._handle_health_detailed)
-    app.router.add_get("/v1/health", adapter._handle_health)
-    app.router.add_get("/v1/models", adapter._handle_models)
-    app.router.add_get("/api/model/options", adapter._handle_model_options)
-    app.router.add_get("/v1/capabilities", adapter._handle_capabilities)
-    app.router.add_get("/v1/skills", adapter._handle_skills)
-    app.router.add_get("/v1/toolsets", adapter._handle_toolsets)
-    app.router.add_post("/api/sessions/{session_id}/chat", adapter._handle_session_chat)
-    app.router.add_post("/api/sessions/{session_id}/chat/stream", adapter._handle_session_chat_stream)
-    app.router.add_post("/v1/chat/completions", adapter._handle_chat_completions)
-    app.router.add_post("/v1/responses", adapter._handle_responses)
-    app.router.add_get("/v1/responses/{response_id}", adapter._handle_get_response)
-    app.router.add_delete("/v1/responses/{response_id}", adapter._handle_delete_response)
-    app.router.add_post(
-        "/api/platforms/{platform}/events",
-        adapter._handle_platform_event_callback,
-    )
-    return app
+# Helpers for HTTP tests live in api_server_harness.
+from tests.gateway.api_server_harness import create_app as _create_app, make_adapter as _make_adapter
 
 
 class _FakeGoogleChatAdapter:
@@ -867,7 +840,6 @@ class TestHealthDetailedEndpoint:
             assert adapter._readiness_work_counts() == (4, 0, 0)
 
 
-# ---------------------------------------------------------------------------
 # /v1/models endpoint
 # ---------------------------------------------------------------------------
 
@@ -1336,8 +1308,6 @@ class TestChatCompletionsEndpoint:
             assert '"status": "running"' not in body
             assert '"status": "completed"' not in body
 
-
-# ---------------------------------------------------------------------------
 # _derive_chat_session_id unit tests
 # ---------------------------------------------------------------------------
 
@@ -1424,6 +1394,8 @@ class TestResponsesEndpoint:
     async def test_previous_response_id_stores_compressed_transcript_directly(self, adapter):
         """After compression, stored history is the compressed transcript, not prior + compressed."""
         prior_history = [
+
+
             {"role": "user", "content": "What is 1+1?"},
             {"role": "assistant", "content": "2"},
         ] * 10  # 20 messages — enough to simulate a long conversation
@@ -1475,7 +1447,6 @@ class TestResponsesEndpoint:
             )
         # Must contain the compressed transcript
         assert stored_history == compressed_history
-
 
     @pytest.mark.asyncio
     async def test_previous_response_id_outputs_only_current_turn_items(self, adapter):
@@ -1869,8 +1840,6 @@ class TestEndpointAuth:
             )
             assert resp.status == 401
 
-
-# ---------------------------------------------------------------------------
 # Config integration
 # ---------------------------------------------------------------------------
 

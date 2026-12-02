@@ -154,6 +154,21 @@ def _hermes_extras(completed, is_partial, is_failed, err_msg, finish_reason: str
             "error_code": error_code}
 
 
+def _stream_finish_chunk(chunk, *, finish_reason: str, usage: dict[str, int], err_msg, presentation_muted: bool,
+                         agent_error, completed, is_partial, is_failed, budget_exhausted: bool) -> dict[str, Any]:
+    """The terminal ``chat.completion.chunk``: usage, the error envelope, and Hermes' finish extras."""
+    finish_chunk = chunk({}, finish_reason, usage=usage)
+    if finish_reason != "stop":
+        if err_msg and not presentation_muted:
+            finish_chunk["error"] = {
+                "message": err_msg,
+                "type": type(agent_error).__name__ if agent_error else "agent_error"}
+        finish_chunk["hermes"] = _hermes_extras(
+            completed, is_partial, is_failed, "" if presentation_muted else err_msg, finish_reason,
+            budget_exhausted=budget_exhausted)
+    return finish_chunk
+
+
 def _transformed_notice() -> str:
     return t("platform.api_server.transformed_notice")
 
@@ -891,6 +906,7 @@ class OpenAICompatRoutesMixin:
             ThreadSafeAsyncQueue, _api_request_profile, _chat_usage_payload, _coerce_request_bool,
             _content_has_visible_payload, _derive_chat_session_id, _error_response, _invalid_request,
             _openai_error, _redact_api_error_text, _resolve_media_to_data_urls)
+        from gateway.platforms.api_server_file_export import finalize_batch_reply, message_presentation_extras
         # Bound total in-flight agent runs (configurable; #7483).
         limited = self._concurrency_limited_response()
         if limited is not None:
@@ -1033,7 +1049,7 @@ class OpenAICompatRoutesMixin:
             return err
         result, usage = outcome
         presentation_muted = result.get("_notification_presentation_suppressed") is True
-        final_response = _resolve_media_to_data_urls(result.get("final_response") or "")
+        final_response, media_blocks = finalize_batch_reply(self, request, result.get("final_response") or "")
         completed, is_partial, is_failed, err_msg = _result_flags(result)
         if err_msg:
             err_msg = _redact_api_error_text(err_msg)
@@ -1063,10 +1079,11 @@ class OpenAICompatRoutesMixin:
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "" if presentation_muted else final_response},
                          "finish_reason": finish_reason}],
             "usage": _chat_usage_payload(usage)}
-        # Non-streaming twin of ``delta.reasoning_content`` (#99552).
-        reasoning_text = _turn_reasoning_text(history, user_message, result)
-        if reasoning_text and not presentation_muted:
-            response_data["choices"][0]["message"]["reasoning_content"] = reasoning_text
+        # Non-streaming twin of ``delta.reasoning_content`` (#99552) and the multimodal
+        # content parts; both are gated so a muted turn leaks neither text nor media.
+        response_data["choices"][0]["message"].update(message_presentation_extras(
+            presentation_muted, final_response, media_blocks,
+            _turn_reasoning_text(history, user_message, result)))
         if is_partial or is_failed or not completed:
             response_data["hermes"] = _hermes_extras(
                 completed, is_partial, is_failed, "" if presentation_muted else err_msg, finish_reason,
@@ -1173,17 +1190,25 @@ class OpenAICompatRoutesMixin:
         created: int, stream_q, agent_task, agent_ref=None, session_id: str | None = None,
         gateway_session_key: str | None = None) -> web.StreamResponse:
         """Stream ``chat.completion.chunk`` frames from the agent's delta queue. On client
-        disconnect the agent is interrupted (stops LLM calls), then its task wrapper cancelled."""
+        disconnect the agent is interrupted (stops LLM calls), then its task wrapper cancelled.
+        Inline ``data:`` URLs are rewritten to ``/v1/files/...`` URLs before reaching the client."""
         from gateway.platforms.api_server import (
             _abandon_agent_task, _chat_usage_payload, _redact_api_error_text, _resolve_media_to_data_urls,
             _sse_frame)
+        from gateway.platforms.api_server_file_export import StreamTextEmitter, streamed_media_tail
         response = await self._prepare_sse_response(request, session_id, gateway_session_key)
 
         def _chunk(delta: dict[str, Any], finish_reason=None, **extra) -> dict[str, Any]:
             return {"id": completion_id, "object": "chat.completion.chunk", "created": created,
                     "model": model,
                     "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}], **extra}
-        content_sent = False
+
+        async def _write_content(text: str) -> None:
+            await response.write(_sse_frame(_chunk({"content": text})))
+
+        # The emitter routes text through a data:<mime>;base64 filter: each complete data URL is
+        # decoded, cached, registered and replaced by /v1/files/{id}.ext before it reaches the client.
+        emitter = StreamTextEmitter(self, request, _write_content)
         try:
             await response.write(_sse_frame(_chunk({"role": "assistant"})))
             async for delta in _iter_stream_items(stream_q, agent_task, response):
@@ -1202,10 +1227,13 @@ class OpenAICompatRoutesMixin:
                     await response.write(_sse_frame(delta[1], event="hermes.status"))
                 elif isinstance(delta, tuple) and len(delta) == 2 and delta[0] == "__approval__":
                     await response.write(_sse_frame(delta[1], event="approval.request"))
+                elif isinstance(delta, str):
+                    # Text goes through the emitter's data-URL filter, which may hold back a
+                    # partial ``data:`` prefix until the URL completes.
+                    await emitter.feed(delta)
                 else:
-                    if delta:
-                        content_sent = True
                     await response.write(_sse_frame(_chunk({"content": delta})))
+            await emitter.flush()
             # The agent can fail after the queue drains (task raises / result flagged failed or
             # partial): surface a non-"stop" finish_reason like the non-streaming path.
             usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
@@ -1213,8 +1241,10 @@ class OpenAICompatRoutesMixin:
             try:
                 result, agent_usage = await agent_task
                 usage = agent_usage or usage
+                media_markdown = streamed_media_tail(self, request, result)
             except Exception as exc:
                 agent_error = exc
+                media_markdown = ""
                 logger.error("Agent task %s failed during SSE streaming: %s", completion_id, exc)
             completed, is_partial, is_failed, err_msg = _result_flags(result)
             if agent_error is not None:
@@ -1225,7 +1255,6 @@ class OpenAICompatRoutesMixin:
             budget_exhausted = _budget_exhausted(result)
             finish_reason = _finish_reason(completed, is_partial, is_failed, err_msg, agent_error,
                                            budget_exhausted=budget_exhausted)
-            finish_chunk = _chunk({}, finish_reason, usage=_chat_usage_payload(usage))
             presentation_muted = (
                 (isinstance(result, dict) and result.get("_notification_presentation_suppressed") is True)
                 or getattr(agent_error, "_notification_presentation_suppressed", False) is True
@@ -1234,7 +1263,7 @@ class OpenAICompatRoutesMixin:
             # content) can return a final_response without firing any content delta; emit it
             # once so the client does not see an empty stream (#31449). Mirrors
             # _ResponsesStream.collect_result for /v1/responses.
-            if not content_sent and not presentation_muted and isinstance(result, dict):
+            if not emitter.content_sent and not presentation_muted and isinstance(result, dict):
                 fallback_text = _resolve_media_to_data_urls(result.get("final_response") or "")
                 if fallback_text:
                     await response.write(_sse_frame(_chunk({"content": fallback_text})))
@@ -1243,14 +1272,17 @@ class OpenAICompatRoutesMixin:
                 tail, appended = _post_stream_transform(result)
                 if tail:
                     await response.write(_sse_frame(_chunk({"content": tail if appended else _transformed_notice() + tail})))
-            if finish_reason != "stop":
-                if err_msg and not presentation_muted:
-                    finish_chunk["error"] = {
-                        "message": err_msg,
-                        "type": type(agent_error).__name__ if agent_error else "agent_error"}
-                finish_chunk["hermes"] = _hermes_extras(
-                    completed, is_partial, is_failed, "" if presentation_muted else err_msg, finish_reason,
-                    budget_exhausted=budget_exhausted)
+            # The media tail is a terminal emission added after the result is known, so it
+            # must honor the notification-internal mute the batch path enforces — a
+            # suppressed turn leaks no media. (Live deltas are not a separate concern:
+            # notification_turn nulls the presentation callbacks before the turn, so a
+            # muted turn never streams them in the first place.)
+            if media_markdown and not presentation_muted:
+                await _write_content(f"\n\n{media_markdown}")
+            finish_chunk = _stream_finish_chunk(
+                _chunk, finish_reason=finish_reason, usage=_chat_usage_payload(usage), err_msg=err_msg,
+                presentation_muted=presentation_muted, agent_error=agent_error, completed=completed,
+                is_partial=is_partial, is_failed=is_failed, budget_exhausted=budget_exhausted)
             await response.write(_sse_frame(finish_chunk))
             await response.write(b"data: [DONE]\n\n")
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
@@ -1499,7 +1531,7 @@ class OpenAICompatRoutesMixin:
         response_data = {
             "id": response_id, "object": "response", "status": _response_status(result),
             "created_at": created_at, "model": response_model,
-            "output": self._extract_output_items(result, start_index=output_start_index,
+            "output": self._extract_output_items(result, request, start_index=output_start_index,
                 **({'response_id': response_id} if durable_key else {})),
             "usage": _responses_usage_payload(usage)}
         response_store = self._current_response_store()  # at use time: the store can be swapped mid-turn
@@ -1613,10 +1645,11 @@ class OpenAICompatRoutesMixin:
                 out.append(projected)
         return out
 
-    @staticmethod
-    def _extract_output_items(result: dict[str, Any], start_index: int = 0, *, response_id=None) -> list[dict[str, Any]]:
+    def _extract_output_items(self, result: dict[str, Any], request: Optional[web.Request] = None,
+                              start_index: int = 0, *, response_id=None) -> list[dict[str, Any]]:
         """Output items from ``result["messages"][start_index:]``: ``function_call`` per assistant
-        tool_call, ``function_call_output`` per tool message, then the final ``message``."""
+        tool_call, ``function_call_output`` per tool message, then the final ``message`` with
+        structured outbound media blocks (served via /v1/files) when a request is available."""
         from gateway.platforms.api_server import _redact_api_error_text
         items: list[dict[str, Any]] = []
         messages = result.get("messages", [])
@@ -1646,7 +1679,12 @@ class OpenAICompatRoutesMixin:
                     "output": msg.get("content", "")})
         final = result.get("final_response", "") or _redact_api_error_text(
             result.get("error", "(No response generated)"))
-        items.append(_message_item(final))
+        content_blocks: list[dict[str, Any]] = [{"type": "output_text", "text": final}]
+        if request is not None:
+            from gateway.platforms.api_server_file_export import finalize_responses_message
+            final, media_blocks = finalize_responses_message(self, request, final)
+            content_blocks = [{"type": "output_text", "text": final}] + media_blocks
+        items.append({"type": "message", "role": "assistant", "content": content_blocks})
         if response_id is not None:
             from gateway.platforms.api_server_response_identity import identify_output
             return identify_output(items, response_id)

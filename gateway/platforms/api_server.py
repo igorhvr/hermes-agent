@@ -22,10 +22,9 @@ import sys
 import threading
 import time
 import uuid
-from datetime import datetime, timezone, UTC
+from datetime import datetime, UTC
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-
 # _resolve_request_profile result for a /p/<profile>/ prefix this gateway does not serve (-> 404);
 # distinct from None (no prefix / multiplexing off -> default profile).
 _PROFILE_REJECTED = object()
@@ -115,6 +114,8 @@ from gateway.platforms import (
     api_server_room_dispatch as _room_dispatch, api_server_room_grants as _room_grants, api_server_runs as _api_runs)
 from gateway.platforms import api_server_drain as _api_drain
 from gateway.platforms.api_server_openai_routes import OpenAICompatRoutesMixin
+from gateway.platforms.api_server_config_guard import listen_address
+from gateway.platforms.api_server_file_export import FileExportMixin, _StreamDataURLFilter, _choose_export_ext
 from gateway.platforms.api_server_memory_sessions import ApiServerMemorySessions
 from gateway.platforms.api_server_bot_chat import reset_local_title_owner
 from gateway.platforms.base import (
@@ -168,25 +169,13 @@ def _hermes_version() -> str:
 
 
 # Default settings
-DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 8642
 _BIND_ATTEMPTS = 5  # EADDRINUSE retries while a restart's predecessor releases the port (#91547)
-
-
-def listen_address(extra: dict[str, Any]) -> tuple[str, int]:
-    """Host/port the adapter binds: config.yaml ``platforms.api_server`` wins over the env fallbacks.
-
-    Shared with the CLI restart path, which must wait on the SAME address the replacement will
-    bind — an env-only reading missed every config.yaml port (#91547).
-    """
-    host = extra.get("host", os.getenv("API_SERVER_HOST", DEFAULT_HOST))
-    raw_port = extra.get("port")
-    if raw_port is None:
-        raw_port = os.getenv("API_SERVER_PORT", str(DEFAULT_PORT))
-    return host, _coerce_port(raw_port, DEFAULT_PORT)
-MAX_REQUEST_BYTES = 10_000_000  # 10 MB — accommodates long agent conversations with tool calls
+MAX_REQUEST_BYTES = 32_000_000  # 32 MB limit for rich OpenAI-style multimodal payloads
 # Send a comment before remote API clients' common 20-second idle deadline.
 # This constant is shared by OpenAI chat/Responses and native session SSE.
+# Kept at upstream's 10s over the multimodal feature's 30s: upstream
+# deliberately tightened the cadence for 20s-idle clients, and the
+# multimodal payload cost lives in MAX_REQUEST_BYTES, not the heartbeat.
 CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS = 10.0
 API_SERVER_HEARTBEAT_SECONDS = 30.0
 API_SERVER_LATENCY_SAMPLE_LIMIT = 512
@@ -1000,7 +989,7 @@ def _run_route_delegate(name: str):
     return _handler
 
 
-class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
+class APIServerAdapter(FileExportMixin, OpenAICompatRoutesMixin, BasePlatformAdapter):
     """aiohttp server routing OpenAI-format requests through hermes-agent's AIAgent."""
 
     # Stateless request/response (``send()`` is a stub): async-delivery tools must not promise
@@ -1057,6 +1046,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         _api_runs._initialize_run_state(self, store_factory=RunIdempotencyStore)
         self._session_db: Optional[Any] = None  # explicit override (tests/manual wiring)
         self._home_stores: dict[str, Any] = {}  # per-profile-home storage interface handle cache
+        self._file_exports: dict[str, dict[str, Any]] = {}
         self._session_db_cache_lock = threading.Lock()
         self._session_db_cache_closed = False
         # Last-known-good model per gateway_session_key ("*" = process-wide; never session_id,
@@ -1540,6 +1530,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             ("POST", "/v1/responses", self._handle_responses),
             ("GET", "/v1/responses/{response_id}", self._handle_get_response),
             ("DELETE", "/v1/responses/{response_id}", self._handle_delete_response),
+            # The trailing ``{ext}`` is optional so old extension-less URLs still resolve.
+            ("GET", r"/v1/files/{file_id:[A-Za-z0-9]+}{ext:(?:\.[A-Za-z0-9]{1,8})?}", self._handle_get_file),
             # Platform event ingress: authenticated by the target adapter's own verifier,
             # NOT API_SERVER_KEY (external platforms hold no API server key).
             ("POST", "/api/platforms/{platform}/events", self._handle_platform_event_callback),
