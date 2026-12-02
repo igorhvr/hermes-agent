@@ -99,10 +99,15 @@ class GatewayGoalManager(_Remote):
     next_continuation_prompt = _Local.next_continuation_prompt
     del _Local
 
-    def set(self, goal, *, max_turns=None, contract=None):
+    def set(self, goal, *, max_turns=None, contract=None, no_park=False, dont_ask_user_input=False):
         kwargs = {"max_turns": max_turns} if max_turns is not None else {}
         if contract is not None:
             kwargs["contract"] = contract.to_dict()
+        # Per-goal autonomy flags (``/goal no-park:`` etc.) ride the same RPC.
+        if no_park:
+            kwargs["no_park"] = True
+        if dont_ask_user_input:
+            kwargs["dont_ask_user_input"] = True
         return self._rpc("set", goal, **kwargs)
 
     def pause(self, reason="user-paused"):

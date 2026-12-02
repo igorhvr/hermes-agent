@@ -93,9 +93,6 @@ class TestJudgeGoal:
             verdict, reason, _, _wd, _tf = goals.judge_goal("goal", "agent response")
         assert verdict == "done"
         assert reason == "achieved"
-
-
-
 # ──────────────────────────────────────────────────────────────────────
 # GoalManager lifecycle + persistence
 # ──────────────────────────────────────────────────────────────────────
@@ -135,8 +132,6 @@ class TestGoalManager:
         assert prompt is not None
         assert "port goal command to hermes" in prompt
         assert prompt.strip()  # non-empty
-
-
 # ──────────────────────────────────────────────────────────────────────
 # Smoke: CommandDef is wired
 # ──────────────────────────────────────────────────────────────────────
@@ -701,6 +696,32 @@ class TestParseContract:
         assert c.constraints == "public API"
 
 
+class TestContinuationPromptContractWithSubgoals:
+    """``next_continuation_prompt`` folds subgoals into the contract block. The contract block is
+    rendered from the narrowed ``GoalState`` local (``_build_contract_block(state)``), so this is
+    the runtime contract that turns the ``GoalState | None`` narrowing fix into a test: the
+    subgoal criteria must still be appended, byte-for-byte, to the rendered contract."""
+
+    def test_contract_block_folds_in_subgoal_criteria(self, hermes_home):
+        from hermes_cli.goals import CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE
+        from hermes_cli.goals import GoalContract, GoalManager
+
+        contract = GoalContract(outcome="service is live", verification="health check returns 200")
+        mgr = GoalManager(session_id="cont-contract-subgoals")
+        state = mgr.set("deploy the service", contract=contract)
+        state.subgoals = ["ping the health endpoint", "watch the error rate"]
+
+        expected_block = contract.render_block() + (
+            "\n- Extra criterion 1: ping the health endpoint"
+            "\n- Extra criterion 2: watch the error rate"
+        )
+        assert mgr.next_continuation_prompt() == (
+            CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE.format(
+                goal="deploy the service", contract_block=expected_block
+            )
+        )
+
+
 class TestGoalContractSerialization:
     def test_roundtrip_with_contract(self):
         from hermes_cli.goals import GoalState, GoalContract
@@ -736,8 +757,6 @@ class TestGoalContractSerialization:
         assert "Outcome: X" in block
         assert "Verification: Y" in block
         assert "Constraints" not in block
-
-
 class TestGoalManagerContract:
 
 

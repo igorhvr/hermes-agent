@@ -4,11 +4,19 @@
   ``GoalManager`` (the one object every surface drives, through ``hermes_cli.goal_command``).
 - ``kanban_loop``: the kanban worker goal loop (a goal-mode worker driven turn by turn until it
   finishes its card), judged by ``manager``'s judge.
+- ``prompts``: the judge/continuation prompt text and the ``/goal`` flag parsing (``no-park:`` /
+  ``dont-ask-user-input:``), re-exported here because ``goal_command`` drives the flags through
+  this package.
 """
 from hermes_cli.goals.kanban_loop import (
     KANBAN_GOAL_CONTINUATION_TEMPLATE,
     KANBAN_GOAL_FINALIZE_TEMPLATE,
     run_kanban_goal_loop,
+)
+from hermes_cli.goals.prompts import (
+    parse_dont_ask_user_input_prefix,
+    parse_goal_flags,
+    parse_no_park_prefix,
 )
 from hermes_cli.goals.manager import (
     BLOCKED_VERDICTS,
@@ -70,6 +78,9 @@ __all__ = [
     "load_goal",
     "migrate_goal_to_session",
     "parse_contract",
+    "parse_dont_ask_user_input_prefix",
+    "parse_goal_flags",
+    "parse_no_park_prefix",
     "run_gate",
     "run_kanban_goal_loop",
     "save_goal",
